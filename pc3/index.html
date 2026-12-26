@@ -3,65 +3,185 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Antigravity Studio · 正在连接工作台...</title>
+<title>lanx · 正在连接工作台...</title>
 <style>
   body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center;
          background:#0b0d14; color:#e2e8f0; font-family:system-ui,-apple-system,sans-serif; }
-  .card { text-align:center; padding:32px 24px; max-width:380px; }
+  .card { text-align:center; padding:32px 24px; max-width:400px; width:90%; }
   .spin { width:36px; height:36px; border:3px solid rgba(99,102,241,.25); border-top-color:#6366f1;
           border-radius:50%; animation:r .8s linear infinite; margin:0 auto 16px; }
   @keyframes r { to { transform:rotate(360deg); } }
-  .sub { color:#94a3b8; font-size:13px; margin-top:8px; word-break:break-all; line-height:1.5; }
-  .btn { display:none; margin-top:16px; padding:10px 18px; border-radius:10px; background:#6366f1;
-         color:#fff; text-decoration:none; font-size:14px; font-weight:600; }
+  .title { font-size:16px; font-weight:600; color:#f1f5f9; }
+  .sub { color:#94a3b8; font-size:13px; margin-top:10px; word-break:break-all; line-height:1.55; }
+  .btn { display:none; margin-top:18px; padding:10px 20px; border-radius:10px; background:#6366f1;
+         color:#fff; text-decoration:none; font-size:14px; font-weight:600; transition:opacity .15s; }
+  .btn:hover { opacity:.9; }
 </style>
 </head>
 <body>
-<!-- agy_redirect_v2 -->
+<!-- agy_redirect_v3 -->
 <div class="card">
   <div class="spin"></div>
-  <div>正在连接 Antigravity Studio...</div>
-  <div class="sub" id="msg">正在同步高速公网入口</div>
-  <a class="btn" id="directBtn" href="#">立即进入工作台</a>
+  <div class="title">正在连接 lanx 工作台...</div>
+  <div class="sub" id="msg">正在并发验证高速公网线路</div>
+  <a class="btn" id="directBtn" href="#">直接打开当前地址</a>
 </div>
 <script>
-(async function() {
+(function() {
   const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-  const go = function(rawUrl) {
-    if (!rawUrl || !rawUrl.startsWith("https://")) return false;
-    const target = rawUrl.replace(/\/+$/, "") + (isMobile ? "/?m=1" : "/");
-    try { localStorage.setItem("agy_last_tunnel_url", rawUrl.replace(/\/+$/, "")); } catch (e) {}
-    document.getElementById("msg").textContent = target;
-    const btn = document.getElementById("directBtn");
-    btn.href = target;
-    btn.style.display = "inline-block";
-    location.replace(target);
+  const msgEl = document.getElementById("msg");
+  const btnEl = document.getElementById("directBtn");
+  let jumped = false;
+  let latestConfiguredUrl = "";
+  const candidates = new Set();
+  const inFlight = new Set();
+
+  function cleanBase(u) {
+    if (!u || typeof u !== "string") return "";
+    const s = u.trim().replace(/\/+$/, "");
+    return s.startsWith("https://") ? s : "";
+  }
+
+  function targetHref(base) {
+    return base + (isMobile ? "/?m=1" : "/");
+  }
+
+  function updateFallbackBtn(base) {
+    const b = cleanBase(base);
+    if (!b) return;
+    latestConfiguredUrl = b;
+    btnEl.href = targetHref(b);
+    btnEl.style.display = "inline-block";
+  }
+
+  function go(rawUrl) {
+    const base = cleanBase(rawUrl);
+    if (!base || jumped) return false;
+    jumped = true;
+    try { localStorage.setItem("agy_last_tunnel_url", base); } catch (_) {}
+    const dest = targetHref(base);
+    msgEl.textContent = "线路已就绪，正在进入: " + dest;
+    btnEl.href = dest;
+    btnEl.style.display = "inline-block";
+    location.replace(dest);
     return true;
-  };
-  let timer = setTimeout(function() {
+  }
+
+  async function probeAndGo(rawUrl, timeoutMs) {
+    const base = cleanBase(rawUrl);
+    if (!base || jumped || inFlight.has(base)) return false;
+    candidates.add(base);
+    inFlight.add(base);
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs || 4500) : null;
     try {
-      const cached = localStorage.getItem("agy_last_tunnel_url");
-      if (cached) go(cached);
-    } catch (e) {}
-  }, 3200);
-  try {
-    const res = await fetch("url.json?cb=" + Date.now(), { cache: "no-store" });
-    const data = await res.json();
-    clearTimeout(timer);
-    if (!data || !go(data.url)) {
-      document.getElementById("msg").textContent = "暂未获取到有效公网地址";
+      const res = await fetch(base + "/gateway/health?_t=" + Date.now(), {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        credentials: "omit",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (tid) clearTimeout(tid);
+      if (res && res.ok) {
+        const data = await res.json();
+        if (data && data.ok === true) {
+          return go(base);
+        }
+      }
+    } catch (_) {
+      if (tid) clearTimeout(tid);
+    } finally {
+      inFlight.delete(base);
     }
-  } catch (e) {
-    clearTimeout(timer);
-    let usedCache = false;
-    try {
-      const cached = localStorage.getItem("agy_last_tunnel_url");
-      if (cached) usedCache = go(cached);
-    } catch (_) {}
-    if (!usedCache) {
-      document.getElementById("msg").textContent = "拉取配置失败: " + e.message;
+    return false;
+  }
+
+  function ingestConfig(data) {
+    if (!data || typeof data !== "object") return;
+    const u = cleanBase(data.url);
+    const p = cleanBase(data.primary_url);
+    if (p) {
+      try { localStorage.setItem("agy_primary_tunnel_url", p); } catch (_) {}
+    }
+    if (u) {
+      updateFallbackBtn(u);
+      probeAndGo(u, 4500);
+    }
+    if (p && p !== u) {
+      if (!latestConfiguredUrl) updateFallbackBtn(p);
+      probeAndGo(p, 4500);
     }
   }
+
+  async function fetchPagesConfig() {
+    try {
+      const r = await fetch("url.json?cb=" + Date.now(), { cache: "no-store" });
+      if (r.ok) ingestConfig(await r.json());
+    } catch (_) {}
+  }
+
+  function inferGithubApiUrl() {
+    const host = location.hostname || "";
+    if (!host.endsWith(".github.io")) return "";
+    const owner = host.slice(0, -".github.io".length);
+    const parts = (location.pathname || "/").split("/").filter(Boolean);
+    if (!owner || parts.length === 0) return "";
+    const repo = parts[0];
+    let subParts = parts.slice(1);
+    if (subParts.length && /\.[a-z0-9]+$/i.test(subParts[subParts.length - 1])) {
+      subParts = subParts.slice(0, -1);
+    }
+    const relPath = (subParts.length ? subParts.join("/") + "/" : "") + "url.json";
+    return "https://api.github.com/repos/" + owner + "/" + repo + "/contents/" + relPath + "?_=" + Date.now();
+  }
+
+  async function fetchRealtimeGithubConfig() {
+    const apiUrl = inferGithubApiUrl();
+    if (!apiUrl || jumped) return;
+    try {
+      const r = await fetch(apiUrl, {
+        headers: { "Accept": "application/vnd.github+json" },
+        cache: "no-store"
+      });
+      if (!r.ok) return;
+      const meta = await r.json();
+      if (meta && typeof meta.content === "string") {
+        const raw = atob(meta.content.replace(/\s+/g, ""));
+        ingestConfig(JSON.parse(raw));
+      }
+    } catch (_) {}
+  }
+
+  // 0ms instant race: probe remembered primary/last fixed URLs AND fetch same-origin url.json concurrently!
+  try {
+    const savedPrimary = cleanBase(localStorage.getItem("agy_primary_tunnel_url"));
+    const savedLast = cleanBase(localStorage.getItem("agy_last_tunnel_url"));
+    if (savedPrimary) probeAndGo(savedPrimary, 4000);
+    if (savedLast && savedLast !== savedPrimary) probeAndGo(savedLast, 4000);
+  } catch (_) {}
+
+  fetchPagesConfig();
+
+  // Bypass GitHub Pages 60s CDN build lag if still not connected after 900ms
+  setTimeout(function() {
+    if (!jumped) fetchRealtimeGithubConfig();
+  }, 900);
+
+  // Auto-recovery loop: never blind-jump into a dead 404 screen; keep probing every 2s until local studio answers!
+  let round = 1;
+  const retryTimer = setInterval(function() {
+    if (jumped) {
+      clearInterval(retryTimer);
+      return;
+    }
+    round += 1;
+    msgEl.textContent = "正在等待本地工作台响应，自动重连检测中 (#" + round + ")"
+      + (latestConfiguredUrl ? "\n目标: " + latestConfiguredUrl : "");
+    fetchPagesConfig();
+    if (round % 3 === 0) fetchRealtimeGithubConfig();
+    candidates.forEach(function(u) { probeAndGo(u, 4000); });
+  }, 2000);
 })();
 </script>
 </body>
